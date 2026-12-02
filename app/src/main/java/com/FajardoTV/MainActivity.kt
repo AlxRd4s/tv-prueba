@@ -9,6 +9,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -27,10 +28,12 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.isVisible
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -41,11 +44,11 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.ui.PlayerView
 import java.net.HttpURLConnection
 import java.net.URL
@@ -57,6 +60,8 @@ data class Canal(val nombre: String, val url: String)
 
 class MainActivity : Activity() {
 
+    private val TAG = "FajardoTV"
+
     // ====== LO QUE PUEDES CAMBIAR ======
 
     // Tu lista de canales (gist). Sin nombre de archivo y sin "/" al final.
@@ -65,12 +70,17 @@ class MainActivity : Activity() {
 
     private val segundosMinimos = 3L      // minimo que se ve la imagen de inicio
     private val segundosMaximos = 20L     // maximo antes de quitarla igual
-    private val segundosRevision = 60L    // cada cuanto revisa cambios en la lista
+    private val segundosRevision = 300L   // cada cuanto revisa cambios en la lista (5 min)
 
     // Optimizacion para TV con poca RAM (500 MB). Sube a 1920x1080 si tu TV lo aguanta.
     private val maxAnchoVideo = 1280
     private val maxAltoVideo = 720
-    private val limiteBufferBytes = 12 * 1024 * 1024  // tope de RAM del buffer de red
+
+    // Buffer de red: arranque rapido (4 s) y luego hasta 60 s por delante para que el canal
+    // no llegue a 0 s, con un tope de RAM para no ahogar TVs de 512 MB.
+    private val limiteBufferBytes = 32 * 1024 * 1024
+    private val bufferMinimoMs = 4_000
+    private val bufferMaximoMs = 60_000
 
     // Contador de internet (esquina superior derecha)
     private val mostrarSegundosBuffer = true  // muestra tambien los segundos de video ya descargados
@@ -108,6 +118,10 @@ class MainActivity : Activity() {
     // Caché de resoluciones de enlaces redirigidos (jmp2.uk, FAST, tokenizados)
     private val urlResueltas = ConcurrentHashMap<String, String>()
 
+    // Caché del tipo real de contenido cuando un enlace sin extensión resultó ser HLS.
+    // Evita repetir la petición fallida cada vez que se refresca el canal.
+    private val mimePorUrl = ConcurrentHashMap<String, String>()
+
     private val main = Handler(Looper.getMainLooper())
 
     private var activo = false
@@ -117,6 +131,7 @@ class MainActivity : Activity() {
     // Control de reintentos suaves (429 / lista HLS detenida) y arranque del canal actual
     private var canalArranco = false          // true cuando el canal actual ya llego a READY
     private var reintentosLimite = 0
+    private var intentoHlsForzado = false      // reintento unico tratando un enlace sin extension como HLS
     private val reintentoDiferidoRunnable = Runnable { if (activo) recargarCanalSilencioso() }
 
     private var canales: List<Canal> = emptyList()
@@ -171,8 +186,8 @@ class MainActivity : Activity() {
         return DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(6000)
-            .setReadTimeoutMs(6000)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(15_000)
             .setTransferListener(contadorTransfer)
     }
 
@@ -199,8 +214,10 @@ class MainActivity : Activity() {
         // Usamos Color.TRANSPARENT para que el fondo del View no tape el lienzo de SurfaceView
         playerView = PlayerView(this)
         playerView.setBackgroundColor(Color.TRANSPARENT)
+        playerView.setShutterBackgroundColor(Color.BLACK)
         playerView.useController = false
         playerView.isFocusable = false
+        playerView.setKeepScreenOn(true)
 
         // Cartel con numero y nombre del canal
         banner = TextView(this)
@@ -413,9 +430,13 @@ class MainActivity : Activity() {
                 // Si está en buffering prolongado o la posición de reproducción se congela (imagen trabada con audio o muda)
                 if (estado == Player.STATE_BUFFERING || (estado == Player.STATE_READY && pos == ultimoPosicionVideo && pos > 0)) {
                     segundosAtascado++
-                    // 6 s si el canal ya habia arrancado; 25 s mientras todavia esta arrancando
-                    // (servidores IPTV lentos / decodificador por software en emulador)
-                    val limite = if (canalArranco) 6 else 25
+                    if (segundosAtascado == 3) {
+                        Log.d(TAG, "Posible atasco: estado=$estado pos=$pos buf=${p.totalBufferedDuration}")
+                    }
+                    // 12 s si el canal ya habia arrancado; 30 s mientras todavia esta arrancando.
+                    // Damos margen a TVs lentas que decodifican 1080p por hardware modesto; antes
+                    // 6 s provocaba recargas constantes y el canal nunca terminaba de estabilizarse.
+                    val limite = if (canalArranco) 12 else 30
                     if (segundosAtascado >= limite) {
                         segundosAtascado = 0
                         autoRecuperarOFallarAlSiguiente("Canal congelado")
@@ -448,6 +469,7 @@ class MainActivity : Activity() {
     private fun autoRecuperarOFallarAlSiguiente(razon: String) {
         val canalActual = canales.getOrNull(indice)
         val nombre = canalActual?.nombre ?: ""
+        Log.w(TAG, "Recuperacion: $razon canal=$nombre intentos=$intentosRecuperacion reintentos=$reintentosLimite")
 
         // El servidor limita conexiones (HTTP 429) o no actualiza la lista HLS: NO saltar de
         // canal ni reintentar al instante (eso empeora el bloqueo). Esperar y reintentar el mismo.
@@ -514,11 +536,12 @@ class MainActivity : Activity() {
     private fun crearPlayer(esPreload: Boolean = false): ExoPlayer {
         // En Android 9 / TVs de bajos recursos:
         // 1. Desactivamos tunneling (causa número 1 de videos congelados en Android 9 TV)
-        // 2. Preferimos renderers de extensión (FFmpeg) sobre decodificadores de sistema
-        //    (imprescindible para decodificar MP2, AC3, DTS en Android TV donde MediaCodec suele fallar con MP2)
-        // 3. Habilitamos fallback a decodificadores por software
-        // FabricaRenderers (Mp2AudioRenderer.kt) agrega un decodificador MP2 100% Kotlin/Java,
-        // sin librerias nativas, porque el MediaCodec de muchas Android TV no trae MP2.
+        // 2. Habilitamos renderers de extensión (FFmpeg) sin preferirlos para todo: asi el
+        //    video y el AAC siguen usando el decodificador de hardware, y solo el audio MPEG
+        //    (MP2/MP3) cae en FFmpeg, que si entiende MPEG Layer I/II/III.
+        // 3. Habilitamos fallback a decodificadores por software.
+        // FabricaRenderers (Mp2AudioRenderer.kt) ademas bloquea MediaCodec para audio MPEG y
+        // deja JLayer como ultimo respaldo si FFmpeg no estuviera disponible en el equipo.
         val renderersFactory = FabricaRenderers(this)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
@@ -532,41 +555,52 @@ class MainActivity : Activity() {
             setParameters(
                 buildUponParameters()
                     .setTunnelingEnabled(false) // Evita congelamiento de hardware en Android 9
-                    .setMaxVideoSize(maxAncho, maxAlto) // Evita saturar la memoria GPU
+                    .setMaxVideoSize(maxAncho, maxAlto) // Prefiere 720p para no saturar la GPU
+                    // MUY IMPORTANTE: si el canal solo ofrece 1080p (muy comun en IPTV), permitir
+                    // que se exceda el limite. Antes se descartaba la unica pista de video y el
+                    // canal quedaba en negro aunque el audio sonara.
+                    .setExceedVideoConstraintsIfNecessary(true)
                     .setForceLowestBitrate(esPreload) // Si es precarga, usar bitrate ligero
             )
         }
 
-        // Búfer ultraligero para TVs con muy poca RAM
-        val minBuffer = if (esPreload) 2_000 else 3_000
-        val maxBuffer = if (esPreload) 4_000 else 8_000
-        val bufferPlayback = if (esPreload) 300 else 500
+        // Arranque rapido (pocos segundos) y luego hasta 60 s de colchon por delante.
+        // El tope de bytes evita que una TV de 512 MB se quede sin RAM.
+        val minBuffer = if (esPreload) 4_000 else bufferMinimoMs
+        val maxBuffer = if (esPreload) 15_000 else bufferMaximoMs
+        val bufferPlayback = if (esPreload) 1_000 else 1_500
+        val bufferAfterRebuffer = if (esPreload) 2_000 else 3_000
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 /* minBufferMs = */ minBuffer,
                 /* maxBufferMs = */ maxBuffer,
                 /* bufferForPlaybackMs = */ bufferPlayback,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_000
+                /* bufferForPlaybackAfterRebufferMs = */ bufferAfterRebuffer
             )
             .setTargetBufferBytes(limiteBufferBytes) // tope duro de RAM del buffer
             .setPrioritizeTimeOverSizeThresholds(false) // respeta el tope de bytes
             .setBackBuffer(0, false) // en vivo no se guarda video ya visto
             .build()
 
-        // Política de reintentos rápidos (fallar rápido en lugar de quedarse congelado esperando)
-        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(1) {
-            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long = 500L
+        // Reintentos con espera progresiva. Antes se reintentaba cada 500 ms, lo que golpeaba
+        // al servidor y empeoraba los bloqueos 429/403. Ahora 1 s, 2 s, 4 s, 8 s (maximo),
+        // respetando la cabecera Retry-After cuando el servidor la envia.
+        val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(5) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val sugerido = super.getRetryDelayMsFor(loadErrorInfo)
+                if (sugerido != C.TIME_UNSET) return sugerido
+                val n = loadErrorInfo.errorCount.coerceIn(1, 4)
+                return (1_000L shl (n - 1)).coerceAtMost(8_000L)
+            }
         }
 
-        // Extractor tolerant para MPEG-TS con paquetes PES corruptos o transmisiones IPTV en vivo
+        // Extractor de MPEG-TS con ajustes conservadores. Los flags de deteccion de access
+        // units y de keyframes no-IDR hacian que el decodificador de algunas TVs (Realtek)
+        // recibiera cortes raros en streams con SPS/PPS imperfectos y provocaba tirones.
+        // Dejamos que el extractor entregue los PES tal cual, que es lo mas compatible.
         val extractorsFactory = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
-            .setTsExtractorFlags(
-                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                        DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-            )
-            .setTsExtractorTimestampSearchBytes(1500 * 188)
 
         val mediaSourceFactory = DefaultMediaSourceFactory(httpDataSourceFactory, extractorsFactory)
             .setLoadErrorHandlingPolicy(loadErrorPolicy)
@@ -580,6 +614,14 @@ class MainActivity : Activity() {
 
     private val listenerActual = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
+            val nombreEstado = when (state) {
+                Player.STATE_IDLE -> "IDLE"
+                Player.STATE_BUFFERING -> "BUFFERING"
+                Player.STATE_READY -> "READY"
+                Player.STATE_ENDED -> "ENDED"
+                else -> "?"
+            }
+            Log.d(TAG, "Estado=$nombreEstado pos=${playerActual?.currentPosition} buf=${playerActual?.totalBufferedDuration}")
             if (state == Player.STATE_READY) {
                 videoListo = true
                 canalArranco = true
@@ -591,6 +633,33 @@ class MainActivity : Activity() {
             }
         }
 
+        override fun onTracksChanged(tracks: Tracks) {
+            for (grupo in tracks.groups) {
+                val tipo = grupo.type
+                for (i in 0 until grupo.length) {
+                    val f = grupo.getTrackFormat(i)
+                    Log.d(
+                        TAG,
+                        "Pista tipo=$tipo mime=${f.sampleMimeType} soportada=${grupo.isTrackSupported(i)} " +
+                                "seleccionada=${grupo.isTrackSelected(i)} ${f.width}x${f.height} " +
+                                "sr=${f.sampleRate} ch=${f.channelCount} codecs=${f.codecs}"
+                    )
+                }
+            }
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            Log.w(
+                TAG,
+                "Salto de posicion reason=$reason viejo=${oldPosition.positionMs} nuevo=${newPosition.positionMs} " +
+                        "buf=${playerActual?.totalBufferedDuration}"
+            )
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             val causa = error.cause
             val causaNombre = causa?.javaClass?.simpleName ?: ""
@@ -598,6 +667,22 @@ class MainActivity : Activity() {
                 // Se quedó atrás de la transmisión en vivo: recargar silenciosamente
                 recargarCanalSilencioso()
                 return
+            }
+
+            // Muchos enlaces IPTV no terminan en .m3u8 y parecen archivos progresivos.
+            // Si el primer intento falla al parsear el contenedor, reintentamos UNA vez
+            // tratando la misma URL como manifiesto HLS. Se cachea para no repetir la prueba.
+            val urlActual = canales.getOrNull(indice)?.url
+            if (!intentoHlsForzado && urlActual != null && esErrorDeFormato(error)) {
+                intentoHlsForzado = true
+                mimePorUrl[urlActual] = MimeTypes.APPLICATION_M3U8
+                reproducirEnActual(urlActual)
+                return
+            }
+            // El reintento como HLS tampoco funciono: no dejamos cacheado un tipo equivocado,
+            // para que la proxima sintonizacion vuelva a autodetectar el contenedor.
+            if (intentoHlsForzado && urlActual != null && esErrorDeFormato(error)) {
+                mimePorUrl.remove(urlActual)
             }
 
             val detalle = if (causa is HttpDataSource.InvalidResponseCodeException) {
@@ -609,6 +694,12 @@ class MainActivity : Activity() {
             // Canal caído o error de red: saltar automáticamente al siguiente canal funcional
             autoRecuperarOFallarAlSiguiente(detalle.ifEmpty { error.errorCodeName })
         }
+    }
+
+    private fun esErrorDeFormato(error: PlaybackException): Boolean {
+        if (error.cause is UnrecognizedInputFormatException) return true
+        return error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
     }
 
     private val listenerPreload = object : Player.Listener {
@@ -830,12 +921,12 @@ class MainActivity : Activity() {
             return
         }
 
-        // Solo resolver previa si la URL proviene explícitamente de servicios de redirección conocidos.
-        // Para URLs normales de IPTV (.ts, .mp4, /live/), hacer un pre-connect HTTP abre una segunda conexión
-        // simultánea que causa que los servidores IPTV rechacen a ExoPlayer con 403 Forbidden (límite de 1 conexión).
-        // ExoPlayer (DefaultHttpDataSource) ya maneja redirecciones HTTP 301/302 automáticamente.
+        // Solo resolver previa si la URL proviene de servicios de redirección conocidos y
+        // NO termina ya en .m3u8 (en ese caso ExoPlayer sigue el 301/302 por si solo).
+        // Esto evita una peticion extra innecesaria al servidor IPTV.
         val lower = urlOriginal.lowercase()
-        val requierePreResolucion = lower.contains("jmp2.uk") || lower.contains("stvp")
+        val requierePreResolucion =
+            (lower.contains("jmp2.uk") || lower.contains("stvp")) && !lower.contains(".m3u8")
 
         if (!requierePreResolucion) {
             urlResueltas[urlOriginal] = urlOriginal
@@ -880,43 +971,20 @@ class MainActivity : Activity() {
     private fun crearMediaItem(urlFinal: String, urlOriginal: String = urlFinal): MediaItem {
         val builder = MediaItem.Builder().setUri(urlFinal)
 
-        // Detección automática del tipo de flujo para enlaces que no terminen en .m3u8:
-        // Si la URL final o la original contiene m3u8, stvp, sam, plu, rok, hls, live, etc.,
-        // forzamos explícitamente el tipo de manifiesto HLS para que ExoPlayer no intente leerlo como archivo normal
-        val lowerFinal = urlFinal.lowercase()
-        val lowerOriginal = urlOriginal.lowercase()
-
-        when {
-            lowerFinal.contains(".m3u8") || lowerFinal.contains("m3u8") ||
-                    lowerOriginal.contains("jmp2.uk") || lowerOriginal.contains("stvp") ||
-                    lowerOriginal.contains("/sam-") || lowerOriginal.contains("/plu-") ||
-                    lowerOriginal.contains("/rok-") || lowerFinal.contains("hls") ||
-                    lowerOriginal.contains("hls") -> {
-                builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            }
-            lowerFinal.contains(".mpd") || lowerFinal.contains("dash") -> {
-                builder.setMimeType(MimeTypes.APPLICATION_MPD)
-            }
-            lowerFinal.contains(".ts") || lowerFinal.endsWith(".ts") ||
-                    lowerFinal.contains("output=ts") || lowerOriginal.contains("output=ts") ||
-                    lowerFinal.contains("/live/") || lowerOriginal.contains("/live/") -> {
-                // En servidores IPTV (como Xtream Codes), las transmisiones en vivo a menudo usan URLs que
-                // terminan en .mp4 dentro de rutas como /live/, pero el contenedor real transmitido es MPEG-TS (MPEG2-TS).
-                builder.setMimeType(MimeTypes.VIDEO_MP2T)
-            }
-            lowerFinal.endsWith(".mp2") || lowerFinal.endsWith(".mpa") ||
-                    lowerFinal.endsWith(".m2a") || lowerOriginal.endsWith(".mp2") ||
-                    lowerFinal.contains("format=mp2") -> {
-                builder.setMimeType(MimeTypes.AUDIO_MPEG)
-            }
-        }
+        // Primero usamos el tipo que ya se descubrió para esta URL (por ejemplo, un enlace
+        // sin extensión que resultó ser HLS). Si no, lo detectamos por la URL.
+        val mimeCacheado = mimePorUrl[urlOriginal]
+        val mime = mimeCacheado ?: FormatoMedia.detectarMime(urlFinal, urlOriginal)
+        if (mime != null) builder.setMimeType(mime)
 
         return builder
             .setLiveConfiguration(
                 MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(6_000) // 6s de tolerancia para redes inestables
-                    .setMinOffsetMs(2_000)
-                    .setMaxOffsetMs(15_000)
+                    // Nos mantenemos ~10 s detrás del directo: da colchón para redes inestables
+                    // y permite que el buffer descargue varios segmentos por delante.
+                    .setTargetOffsetMs(10_000)
+                    .setMinOffsetMs(4_000)
+                    .setMaxOffsetMs(30_000)
                     .setMinPlaybackSpeed(1f)
                     .setMaxPlaybackSpeed(1f) // velocidad fija: ahorra CPU/RAM del procesador de audio
                     .build()
@@ -939,6 +1007,7 @@ class MainActivity : Activity() {
         saltosDePrecargaFallida = 0
         intentosRecuperacion = 0
         canalArranco = false
+        intentoHlsForzado = false
         main.removeCallbacks(reintentoDiferidoRunnable)
         detenerVigilanteCongelamiento()
         main.removeCallbacks(ejecutarRefrescoOkRunnable)

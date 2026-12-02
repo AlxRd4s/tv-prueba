@@ -4,6 +4,7 @@ package com.FajardoTV
 
 import android.content.Context
 import android.os.Handler
+import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -18,6 +19,7 @@ import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DecoderAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import javazoom.jl.decoder.Bitstream
 import javazoom.jl.decoder.Decoder
@@ -27,20 +29,34 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Soporte de audio MPEG-1 Layer II (MP2) para Android TV.
+ * Soporte de audio MPEG-1/2 (MP2) y MP3 para Android TV.
  *
- * Por que existe: el MediaCodec de muchas Android TV no trae decodificador MP2 y la extension
- * FFmpeg de Media3 no se publica en Maven (y las versiones precompiladas no incluyen mp2).
- * Aqui el MP2 se decodifica con JLayer (Java puro, sin NDK), que es ligero para audio de
- * 64-192 kbps y no necesita compilar nada.
+ * Por que existe este archivo:
+ * 1) Muchas Android TV traen un decodificador MediaCodec de MP3 que se anuncia como compatible
+ *    con "audio/mpeg-L2" pero en la practica solo decodifica Layer III. El reproductor lo elige,
+ *    falla al decodificar y tumba TODO el canal (ni video ni audio). Por eso filtramos los MIME
+ *    MPEG del selector de MediaCodec: asi el audio MP2/MP3 va al decodificador FFmpeg incluido
+ *    en la app (o a JLayer como ultimo respaldo), que si entiende Layer I/II/III.
+ * 2) Si FFmpeg no estuviera disponible en el dispositivo, JLayer (Java puro, sin NDK) sigue
+ *    funcionando como respaldo para MP2/MP3.
  *
- * Dependencia necesaria en build.gradle del modulo app:
- *   implementation("com.googlecode.soundlibs:jlayer:1.0.1.4") { exclude(group = "junit") }
+ * Dependencias necesarias en build.gradle del modulo app:
+ *   implementation("com.googlecode.soundlibs:jlayer:1.0.1.4")
+ *   implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.3.1+2")
  */
 
 /** Crea el player con todos los renderers normales + el de MP2 al final. */
 @UnstableApi
 class FabricaRenderers(context: Context) : DefaultRenderersFactory(context) {
+
+    init {
+        Log.i(
+            "FajardoTV",
+            "FFmpeg disponible=${androidx.media3.decoder.ffmpeg.FfmpegLibrary.isAvailable()} " +
+                    "MP2=${androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(MimeTypes.AUDIO_MPEG_L2)}"
+        )
+    }
+
     override fun buildAudioRenderers(
         context: Context,
         extensionRendererMode: Int,
@@ -51,12 +67,59 @@ class FabricaRenderers(context: Context) : DefaultRenderersFactory(context) {
         eventListener: AudioRendererEventListener,
         out: ArrayList<Renderer>
     ) {
+        // MediaCodec no es fiable con MPEG audio (Layer II) ni con AC3/E-AC3/DTS/TrueHD
+        // (muchos equipos anuncian soporte pero fallan al decodificar o no tienen passthrough).
+        // Dejamos que esos formatos los resuelva FFmpeg; el resto sigue por hardware.
+        val selectorSinAudioProblematico = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+            if (debeUsarSoftware(mimeType)) {
+                emptyList<MediaCodecInfo>()
+            } else {
+                mediaCodecSelector.getDecoderInfos(
+                    mimeType,
+                    requiresSecureDecoder,
+                    requiresTunnelingDecoder
+                )
+            }
+        }
+
         super.buildAudioRenderers(
-            context, extensionRendererMode, mediaCodecSelector,
-            enableDecoderFallback, audioSink, eventHandler, eventListener, out
+            context,
+            extensionRendererMode,
+            selectorSinAudioProblematico,
+            enableDecoderFallback,
+            audioSink,
+            eventHandler,
+            eventListener,
+            out
         )
-        // Solo toma los flujos "audio/mpeg-L2"; todo lo demas sigue con MediaCodec.
+
+        // Ultimo respaldo: decodificador Java puro. Solo se elige si FFmpeg no esta disponible.
         out.add(Mp2AudioRenderer(eventHandler, eventListener, audioSink))
+    }
+
+    private companion object {
+        fun debeUsarSoftware(mimeType: String?): Boolean {
+            // MPEG audio siempre va por FFmpeg/JLayer: MediaCodec suele decodificar mal Layer II.
+            if (mimeType == MimeTypes.AUDIO_MPEG ||
+                mimeType == MimeTypes.AUDIO_MPEG_L1 ||
+                mimeType == MimeTypes.AUDIO_MPEG_L2
+            ) return true
+
+            // AC3/E-AC3/DTS/TrueHD solo se desvian si FFmpeg puede decodificarlos de verdad.
+            // Si no, dejamos que MediaCodec/passthrough del equipo lo intente.
+            if (mimeType == MimeTypes.AUDIO_AC3 ||
+                mimeType == MimeTypes.AUDIO_E_AC3 ||
+                mimeType == MimeTypes.AUDIO_E_AC3_JOC ||
+                mimeType == MimeTypes.AUDIO_DTS ||
+                mimeType == MimeTypes.AUDIO_DTS_HD ||
+                mimeType == MimeTypes.AUDIO_TRUEHD
+            ) {
+                return androidx.media3.decoder.ffmpeg.FfmpegLibrary.isAvailable() &&
+                        androidx.media3.decoder.ffmpeg.FfmpegLibrary.supportsFormat(mimeType)
+            }
+
+            return false
+        }
     }
 }
 
@@ -69,15 +132,22 @@ class Mp2AudioRenderer(
 
     override fun getName(): String = "Mp2AudioRenderer"
 
-    override fun supportsFormatInternal(format: Format): Int =
-        if (MimeTypes.AUDIO_MPEG_L2 == format.sampleMimeType) {
+    override fun supportsFormatInternal(format: Format): Int {
+        val mime = format.sampleMimeType
+        return if (mime == MimeTypes.AUDIO_MPEG_L2 ||
+            mime == MimeTypes.AUDIO_MPEG_L1 ||
+            mime == MimeTypes.AUDIO_MPEG
+        ) {
             RendererCapabilities.create(C.FORMAT_HANDLED)
         } else {
             RendererCapabilities.create(C.FORMAT_UNSUPPORTED_TYPE)
         }
+    }
 
-    override fun createDecoder(format: Format, cryptoConfig: CryptoConfig?): Mp2Decoder =
-        Mp2Decoder(format)
+    override fun createDecoder(format: Format, cryptoConfig: CryptoConfig?): Mp2Decoder {
+        Log.i("FajardoTV", "Usando Mp2AudioRenderer/JLayer para ${format.sampleMimeType}")
+        return Mp2Decoder(format)
+    }
 
     override fun getOutputFormat(decoder: Mp2Decoder): Format =
         Format.Builder()
@@ -89,9 +159,14 @@ class Mp2AudioRenderer(
 }
 
 /**
- * Cada muestra que llega del extractor TS es exactamente un frame MP2.
- * Se reutiliza un solo Bitstream/Decoder de JLayer para no generar basura por frame;
- * solo se recrean al hacer seek/flush o si llega un frame corrupto.
+ * Decodifica MP2/MP3 con JLayer. Cada bloque que entrega el extractor (normalmente un PES de TS)
+ * puede contener uno o varios frames MPEG. Se decodifican todos y se entregan como un solo buffer
+ * PCM con el timestamp del bloque.
+ *
+ * Se reutilizan Bitstream y Decoder entre bloques: los PES de audio de un TS son un flujo MPEG
+ * continuo, y el BufferedInputStream interno de JLayer conserva los bytes del frame que queda
+ * partido entre un PES y el siguiente. Asi no se pierde audio en cada frontera de paquete.
+ * Solo se recrea todo si aparece un frame corrupto.
  */
 @Suppress("UNCHECKED_CAST")
 @UnstableApi
@@ -137,7 +212,7 @@ class Mp2Decoder(formato: Format) :
     private var decodificador = Decoder()
 
     // MP2 son 1152 muestras por frame: 2304 shorts (4608 bytes) en estereo. Espacio para varios frames.
-    private var pcm = ByteArray(4608 * 4)
+    private var pcm = ByteArray(4608 * 8)
 
     @Volatile
     var sampleRate: Int = if (formato.sampleRate > 0) formato.sampleRate else 48000
@@ -162,7 +237,8 @@ class Mp2Decoder(formato: Format) :
     override fun createUnexpectedDecodeException(error: Throwable): androidx.media3.decoder.DecoderException =
         androidx.media3.decoder.DecoderException("Error inesperado decodificando MP2", error)
 
-    private fun reiniciarFlujo() {
+    /** Reinicio completo (flush/seek o frame corrupto). */
+    private fun reiniciarTodo() {
         try {
             bitstream.close()
         } catch (_: Exception) {
@@ -177,7 +253,7 @@ class Mp2Decoder(formato: Format) :
         outputBuffer: SimpleDecoderOutputBuffer,
         reset: Boolean
     ): androidx.media3.decoder.DecoderException? {
-        if (reset) reiniciarFlujo()
+        if (reset) reiniciarTodo()
 
         val entrada = inputBuffer.data
         if (entrada == null || !entrada.hasRemaining()) {
@@ -187,6 +263,7 @@ class Mp2Decoder(formato: Format) :
 
         fuente.cargar(entrada)
         var total = 0
+
         try {
             while (true) {
                 val cabecera = bitstream.readFrame() ?: break
@@ -194,19 +271,24 @@ class Mp2Decoder(formato: Format) :
                 val shorts = salida.bufferLength
                 val muestras = salida.buffer
 
-                if (total + shorts * 2 > pcm.size) pcm = pcm.copyOf((total + shorts * 2) * 2)
-                for (i in 0 until shorts) {
-                    val v = muestras[i].toInt()
-                    pcm[total++] = v.toByte()          // little-endian (formato PCM de Android)
-                    pcm[total++] = (v shr 8).toByte()
+                if (shorts > 0) {
+                    val necesarios = total + shorts * 2
+                    if (necesarios > pcm.size) pcm = pcm.copyOf(necesarios * 2)
+                    for (i in 0 until shorts) {
+                        val v = muestras[i].toInt()
+                        pcm[total++] = v.toByte()          // little-endian (formato PCM de Android)
+                        pcm[total++] = (v shr 8).toByte()
+                    }
+                    sampleRate = salida.sampleFrequency
+                    channelCount = salida.channelCount
                 }
-                sampleRate = salida.sampleFrequency
-                channelCount = salida.channelCount
                 bitstream.closeFrame()
             }
         } catch (_: Exception) {
-            // Frame corrupto: se descarta y se resincroniza en el siguiente (como hace MediaCodec).
-            reiniciarFlujo()
+            // Frame corrupto: se descarta el resto del bloque y se resincroniza en el siguiente.
+            // Importante: se recrean Bitstream Y Decoder juntos porque JLayer guarda una
+            // referencia al Bitstream dentro del Decoder.
+            reiniciarTodo()
         }
 
         if (total == 0) {
@@ -230,6 +312,6 @@ class Mp2Decoder(formato: Format) :
     }
 
     private companion object {
-        const val NUM_BUFFERS = 4
+        const val NUM_BUFFERS = 8
     }
 }
